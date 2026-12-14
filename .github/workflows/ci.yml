@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shell syntax
+        run: |
+          set -e
+          for f in portal/portal portal/cgi-bin/api portal/cgi-bin/admin \
+                   portal/install.sh portal/init.d/portal portal/rollback-guard.sh \
+                   portal/make-usb-installer.sh portal/selftest.sh \
+                   portal/selftest-admin.sh; do
+            sh -n "$f"
+          done
+
+      - name: unit tests (stubbed uci/nft)
+        run: |
+          set -e
+          cd portal
+          sh selftest.sh
+          sh selftest-admin.sh
+
+      - name: dist installer builds and installs into a fake root
+        run: |
+          set -e
+          sh portal/make-usb-installer.sh
+          sh -n portal/portal-install.sh
+          rm -rf /tmp/ciroot && mkdir -p /tmp/ciroot
+          ROOT=/tmp/ciroot SKIP=1 sh portal/portal-install.sh
+          test -x /tmp/ciroot/usr/sbin/portal
+          test -x /tmp/ciroot/www-portal/cgi-bin/admin
+          test -f /tmp/ciroot/www-portal/admin/index.html

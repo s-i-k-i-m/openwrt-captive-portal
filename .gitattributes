@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.awk text eol=lf
+*.md text eol=lf
+Makefile text eol=lf
+portal/portal text eol=lf
+*.png binary
+*.gz binary
+*.iso binary
+*.img binary

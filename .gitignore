@@ -1,0 +1,13 @@
+# generated single-file installer
+portal/portal-install.sh
+dist/
+
+# iso build output (everything else is built inside the container)
+iso/out/
+iso/overlay/
+
+# editor / OS noise
+.DS_Store
+Thumbs.db
+*.swp
+*~

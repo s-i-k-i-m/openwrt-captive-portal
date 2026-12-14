@@ -1,0 +1,778 @@
+#!/bin/sh
+# portal - local login portal for OpenWrt: every device may join the network and
+#          get an IP, but internet access is only granted after signing in here.
+#
+#   portal useradd <name> [password] [quota]  add/update an account (quota: 50GB, 500MB, 0=unlimited)
+#   portal passwd <name> <password>           set a new password
+#   portal userdel <name>                     delete an account and end its sessions
+#   portal users                              list accounts with usage
+#   portal quota <name> <value|0>             set an account's data cap
+#   portal reset <name|all>                   reset counted usage
+#   portal traffic                            sample counters and print usage
+#   portal devices                            per-device usage
+#   portal sessions                           list active sessions
+#   portal kick <name|mac|token>              sign a client out
+#   portal check <token>                      print "user mac ip expires [over]" for a session
+#   portal sync                               sample usage, enforce caps, refresh authorisations
+#   portal state                              machine-readable state (used by the admin page)
+#   portal adminpass <password>               set the admin page password
+#   portal boot                               boot-time setup: rules + counters (used by init.d)
+#   portal enable | disable                   turn the internet gate on/off
+#   portal reload                             regenerate nftables rules, reload firewall
+#   portal status                             show portal state and counters
+
+CONF=portal
+BASEDIR=/etc/portal
+USERDB="$BASEDIR/users"
+SESSDIR="$BASEDIR/sessions"
+USAGEDIR="$BASEDIR/usage"
+USERSDB="$USAGEDIR/users"
+DEVDB="$USAGEDIR/devices"
+COUNTERS=/tmp/portal/counters
+INCLUDE=/etc/nftables.d/89-portal.nft
+SET4=portal_auth4
+SETM=portal_auth_mac
+SETU=portal_usage4
+MARK=0x00800000
+
+die() { printf 'portal: %s\n' "$*" >&2; exit 1; }
+log() { logger -t portal "$*" 2>/dev/null; }
+
+cfg() { uci -q get "$CONF.settings.$1"; }
+cfg_def() { _cv=$(cfg "$1"); [ -n "$_cv" ] || _cv=$2; printf '%s' "$_cv"; }
+enabled() { [ "$(cfg_def enabled 1)" != "0" ]; }
+
+lan_ip() {
+	_i=$(uci -q get network.lan.ipaddr)
+	_i=${_i%%/*}
+	[ -n "$_i" ] || _i=192.168.1.1
+	printf '%s' "$_i"
+}
+lan_net() { printf '%s.0/24' "$(lan_ip | cut -d. -f1-3)"; }
+
+# --------------------------------------------------------------- helpers
+valid_user() { printf '%s' "$1" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$'; }
+
+hash_pw() { printf '%s%s' "$1" "$2" | sha256sum | cut -d' ' -f1; }
+
+rand_hex() {
+	_n=$(( ${1:-16} * 2 ))
+	if [ -r /proc/sys/kernel/random/uuid ]; then
+		tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-$_n
+		return 0
+	fi
+	printf '%s%s%s%s' "$(date +%s)" "$$" "$RANDOM" "$RANDOM" | sha256sum | cut -c1-$_n
+}
+
+# "50GB" / "500MB" / "1024" / "0" -> bytes
+to_bytes() {
+	awk -v v="$1" 'BEGIN{
+		gsub(/[[:space:]]/, "", v)
+		if (v == "" || v == "0") { print 0; exit }
+		if (v ~ /^[0-9]+$/) { print v; exit }
+		n = v; sub(/[^0-9.].*$/, "", n)
+		u = toupper(v); sub(/^[0-9.]+/, "", u)
+		m = 1
+		if (u ~ /^K/) m = 1024
+		else if (u ~ /^M/) m = 1048576
+		else if (u ~ /^G/) m = 1073741824
+		else if (u ~ /^T/) m = 1099511627776
+		printf "%.0f\n", n * m
+	}'
+}
+
+# bytes -> "1.4GB"
+human_bytes() {
+	awk -v b="${1:-0}" 'BEGIN{
+		split("B KB MB GB TB PB", u, " ")
+		i = 1
+		while (b >= 1024 && i < 6) { b = b / 1024; i++ }
+		if (i == 1) printf "%.0f%s", b, u[i]
+		else printf "%.1f%s", b, u[i]
+	}'
+}
+
+mac_of_ip() {
+	_m=$(ip -4 neigh show "$1" 2>/dev/null | awk '{ for (i=1;i<=NF;i++) if ($i=="lladdr") { print tolower($(i+1)); exit } }')
+	[ -n "$_m" ] || _m=$(awk -v ip="$1" 'tolower($3)==tolower(ip) { print tolower($2); exit }' /tmp/dhcp.leases 2>/dev/null)
+	printf '%s' "$_m"
+}
+
+# Is the device of this session still on the network? A session must not outlive the
+# connection it was opened for: if it did, a phone that reconnects would still be
+# authorised and the portal would never open again. Wireless stations are read from
+# iw, everything else from the neighbour table (an idle wired client stays STALE,
+# which still counts as present; FAILED/INCOMPLETE means it is gone).
+mac_present() {
+	_m=$1
+	[ -n "$_m" ] && [ "$_m" != "-" ] || return 1
+	for _i in $(iw dev 2>/dev/null | awk '/Interface/ { print $2 }'); do
+		iw dev "$_i" station dump 2>/dev/null | grep -qi "^Station $_m " && return 0
+	done
+	ip -4 neigh show 2>/dev/null | awk -v m="$_m" '
+		tolower($0) ~ ("lladdr " m " ") && $0 !~ /FAILED|INCOMPLETE/ { f = 1 }
+		END { exit f ? 0 : 1 }'
+}
+
+ip_of_mac() {
+	[ -n "$1" ] && [ "$1" != "-" ] || { printf ''; return; }
+	_p=$(ip -4 neigh show dev br-lan 2>/dev/null | awk -v m="$1" '{ for (i=1;i<=NF;i++) if ($i=="lladdr" && tolower($(i+1))==m) { print $1; exit } }')
+	[ -n "$_p" ] || _p=$(awk -v m="$1" 'tolower($2)==m { print $3; exit }' /tmp/dhcp.leases 2>/dev/null)
+	printf '%s' "$_p"
+}
+
+# --------------------------------------------------------------- accounts
+user_line() { grep -m1 "^$1:" "$USERDB" 2>/dev/null; }
+
+quota_of() {
+	_q=$(user_line "$1" | cut -d: -f5)
+	case "$_q" in ''|*[!0-9]*) _q=$(to_bytes "$(cfg_def default_quota 0)") ;; esac
+	case "$_q" in ''|*[!0-9]*) _q=0 ;; esac
+	printf '%s' "$_q"
+}
+
+used_of() {
+	_u=$(awk -v n="$1" '$1 == n { print $2; exit }' "$USERSDB" 2>/dev/null)
+	case "$_u" in ''|*[!0-9]*) _u=0 ;; esac
+	printf '%s' "$_u"
+}
+
+set_used() { # user bytes
+	mkdir -p "$USAGEDIR"
+	[ -f "$USERSDB" ] || : > "$USERSDB"
+	awk -v n="$1" -v v="$2" '
+		$1 == n { print n, v; f=1; next }
+		{ print }
+		END { if (!f) print n, v }' "$USERSDB" > "$USERSDB.$$" && mv -f "$USERSDB.$$" "$USERSDB"
+}
+
+add_used() { # user bytes
+	mkdir -p "$USAGEDIR"
+	[ -f "$USERSDB" ] || : > "$USERSDB"
+	awk -v n="$1" -v d="$2" '
+		$1 == n { print n, ($2 + 0) + d; f=1; next }
+		{ print }
+		END { if (!f) print n, d }' "$USERSDB" > "$USERSDB.$$" && mv -f "$USERSDB.$$" "$USERSDB"
+}
+
+add_dev() { # mac user bytes ip
+	mkdir -p "$USAGEDIR"
+	[ -f "$DEVDB" ] || : > "$DEVDB"
+	awk -v m="$1" -v u="$2" -v d="$3" -v ip="$4" '
+		$1 == m { print m, u, ($3 + 0) + d, ip; f=1; next }
+		{ print }
+		END { if (!f) print m, u, d, ip }' "$DEVDB" > "$DEVDB.$$" && mv -f "$DEVDB.$$" "$DEVDB"
+}
+
+# --------------------------------------------------------------- nft sets
+nft4_add() {
+	[ -n "$1" ] || return 0
+	nft delete element inet fw4 $SET4 "{ $1 }" 2>/dev/null
+	nft add element inet fw4 $SET4 "{ $1 timeout ${2}s }" 2>/dev/null
+	return 0
+}
+nft4_del() { [ -n "$1" ] && nft delete element inet fw4 $SET4 "{ $1 }" 2>/dev/null; return 0; }
+
+nftm_add() {
+	[ -n "$1" ] && [ "$1" != "-" ] || return 0
+	nft delete element inet fw4 $SETM "{ $1 }" 2>/dev/null
+	nft add element inet fw4 $SETM "{ $1 timeout ${2}s }" 2>/dev/null
+	return 0
+}
+nftm_del() { [ -n "$1" ] && [ "$1" != "-" ] && nft delete element inet fw4 $SETM "{ $1 }" 2>/dev/null; return 0; }
+
+# fw4 reload keeps the running table, so a chain re-declared with different
+# hooks/priority would abort the whole reload: remove ours first.
+drop_chains() {
+	for _c in portal_pre portal_out portal_nat portal_count portal_count_fwd; do
+		nft delete chain inet fw4 $_c 2>/dev/null
+	done
+	return 0
+}
+
+singbox_recover() {
+	busybox true 2>/dev/null
+	command -v ubus >/dev/null 2>&1 || return 0
+	_sb=$(ubus call singbox.manager status 2>/dev/null) || return 0
+	case "$_sb" in
+		*'"manager_paused": false'*)
+			case "$_sb" in
+				*'"running": true'*) ;;
+				*) ubus call singbox.manager restart >/dev/null 2>&1 ;;
+			esac ;;
+	esac
+	return 0
+}
+
+set_members() {
+	nft list set inet fw4 "$1" 2>/dev/null | awk '/elements = \{/, /}/' | tr ',' '\n' |
+		grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}|([0-9a-f]{2}:){5}[0-9a-f]{2}'
+}
+
+# --------------------------------------------------------------- rules
+gen_include() {
+	mkdir -p /etc/nftables.d
+	_net=$(lan_net)
+	_port=$(cfg_def port 8081)
+	_tmp="$INCLUDE.tmp"
+
+	{
+		printf '# generated by portal - do not edit; run: portal reload\n'
+		printf 'set %s {\n\ttype ipv4_addr\n\tsize 4096\n\tflags timeout\n}\n' "$SET4"
+		printf 'set %s {\n\ttype ether_addr\n\tsize 4096\n\tflags timeout\n}\n' "$SETM"
+		if enabled; then
+			# per-device byte counters (upload in prerouting, download in forward)
+			printf 'set %s {\n\ttype ipv4_addr\n\tsize 4096\n\tflags dynamic\n\tcounter\n}\n' "$SETU"
+			printf 'chain portal_count {\n'
+			printf '\ttype filter hook prerouting priority -159; policy accept;\n'
+			printf '\tiifname != "br-lan" return\n'
+			printf '\tupdate @%s { ip saddr }\n' "$SETU"
+			printf '}\n'
+			printf 'chain portal_count_fwd {\n'
+			printf '\ttype filter hook forward priority -159; policy accept;\n'
+			printf '\toifname != "br-lan" return\n'
+			printf '\tupdate @%s { ip daddr }\n' "$SETU"
+			printf '}\n'
+			# 1) clients that are not signed in: keep the local network and the
+			#    portal reachable, drop everything that tries to leave it
+			printf 'chain portal_pre {\n'
+			printf '\ttype filter hook prerouting priority -160; policy accept;\n'
+			printf '\tiifname != "br-lan" return\n'
+			printf '\tudp dport 67 return\n'
+			printf '\tudp dport 53 return\n'
+			printf '\ttcp dport 53 return\n'
+			printf '\tip daddr { %s, 255.255.255.255, 224.0.0.0/4 } return\n' "$_net"
+			printf '\tip6 daddr { fe80::/10, fd00::/8, ff00::/8 } return\n'
+			printf '\tether saddr @%s return\n' "$SETM"
+			printf '\tip saddr @%s return\n' "$SET4"
+			printf '\tcounter ct mark set ct mark | %s drop\n' "$MARK"
+			printf '}\n'
+			# 2) the router itself may not tunnel traffic for them either
+			printf 'chain portal_out {\n'
+			printf '\ttype filter hook output priority -160; policy accept;\n'
+			printf '\tct mark & %s != 0 drop\n' "$MARK"
+			printf '}\n'
+			# 3) any plain http request lands on the portal page
+			printf 'chain portal_nat {\n'
+			printf '\ttype nat hook prerouting priority -170; policy accept;\n'
+			printf '\tiifname != "br-lan" counter return\n'
+			printf '\tip daddr %s counter return\n' "$_net"
+			printf '\tether saddr @%s counter return\n' "$SETM"
+			printf '\tip saddr @%s counter return\n' "$SET4"
+			printf '\ttcp dport 80 counter redirect to :%s\n' "$_port"
+			printf '}\n'
+		fi
+	} > "$_tmp"
+
+	# validate inside a throw-away table before touching the live firewall
+	{
+		printf 'table inet __portal_check {\n'
+		cat "$_tmp"
+		printf '}\n'
+	} > "$_tmp.chk"
+	if ! _err=$(nft -c -f "$_tmp.chk" 2>&1); then
+		printf 'portal: generated rules are invalid, include left unchanged:\n%s\n' "$_err" >&2
+		rm -f "$_tmp" "$_tmp.chk"
+		return 1
+	fi
+	rm -f "$_tmp.chk"
+	[ -f "$INCLUDE" ] && cp -f "$INCLUDE" "$INCLUDE.bak"
+	mv "$_tmp" "$INCLUDE"
+	drop_chains
+	if ! _fw=$(/etc/init.d/firewall reload 2>&1); then
+		printf 'portal: firewall reload failed:\n%s\n' "$_fw" >&2
+		singbox_recover
+		return 1
+	fi
+	singbox_recover
+	return 0
+}
+
+# --------------------------------------------------------------- usage
+# read the per-IP byte counters, turn them into deltas and bill them to the
+# user of the session that owns that address right now
+# cron may fire while another command samples: only one may bill a delta
+usage_lock() {
+	_lk=/tmp/portal/lock
+	_i=0
+	while ! mkdir "$_lk" 2>/dev/null; do
+		_i=$(( _i + 1 ))
+		if [ "$_i" -gt 30 ]; then return 1; fi
+		_ts=$(stat -c %Y "$_lk" 2>/dev/null || echo 0)
+		[ $(( $(date +%s) - _ts )) -gt 120 ] && { rmdir "$_lk" 2>/dev/null; continue; }
+		sleep 1
+	done
+	return 0
+}
+usage_unlock() { rmdir /tmp/portal/lock 2>/dev/null; return 0; }
+
+sample_usage() {
+	mkdir -p "$USAGEDIR" /tmp/portal
+	usage_lock || return 0
+	_elems=$(nft list set inet fw4 "$SETU" 2>/dev/null | tr '\n' ' ' |
+		sed -n 's/.*elements = {\([^}]*\)}.*/\1/p')
+	if [ -z "$_elems" ]; then
+		: > "$COUNTERS"
+		usage_unlock
+		return 0
+	fi
+	printf '%s' "$_elems" | tr ',' '\n' |
+		awk '{ for (i = 1; i <= NF; i++) if ($i == "bytes") print $1, $(i + 1) }' > "$COUNTERS.$$"
+	[ -s "$COUNTERS.$$" ] || : > "$COUNTERS.$$"
+
+	while read -r _ip _cur; do
+		case "$_ip" in ''|*[!0-9.]*) continue ;; esac
+		case "$_cur" in ''|*[!0-9]*) continue ;; esac
+		_last=$(awk -v ip="$_ip" '$1 == ip { print $2; exit }' "$COUNTERS" 2>/dev/null)
+		case "$_last" in ''|*[!0-9]*) _last=0 ;; esac
+		_d=$(( _cur - _last ))
+		[ "$_d" -lt 0 ] && _d=$_cur          # counters were reset by a reload
+		[ "$_d" -gt 0 ] || continue
+		_s=$(sess_for_ip "$_ip")
+		set -- $_s
+		[ -n "${1:-}" ] || continue
+		add_used "$1" "$_d"
+		add_dev "$2" "$1" "$_d" "$_ip"
+	done < "$COUNTERS.$$"
+	mv -f "$COUNTERS.$$" "$COUNTERS"
+	usage_unlock
+	return 0
+}
+
+# mark sessions of over-quota accounts and take them off the internet
+enforce_quota() {
+	[ -d "$SESSDIR" ] || return 0
+	for _f in "$SESSDIR"/*; do
+		[ -f "$_f" ] || continue
+		_u=$(cut -d' ' -f1 "$_f"); _m=$(cut -d' ' -f2 "$_f")
+		_ip=$(cut -d' ' -f3 "$_f"); _exp=$(cut -d' ' -f4 "$_f")
+		_ov=$(cut -d' ' -f5 "$_f")
+		case "$_ov" in over) _ov=1 ;; *) _ov=0 ;; esac
+		_q=$(quota_of "$_u"); _used=$(used_of "$_u")
+		_new=0
+		[ "$_q" -gt 0 ] && [ "$_used" -ge "$_q" ] && _new=1
+		[ "$_new" = "$_ov" ] && continue
+		if [ "$_new" = "1" ]; then
+			printf '%s %s %s %s over\n' "$_u" "$_m" "$_ip" "$_exp" > "$_f"
+			nft4_del "$_ip"
+			nftm_del "$_m"
+			log "quota reached: $_u ($_used/$_q) - cut off"
+		else
+			printf '%s %s %s %s\n' "$_u" "$_m" "$_ip" "$_exp" > "$_f"
+			nft4_add "$_ip" 3600
+			nftm_add "$_m" 3600
+		fi
+		chmod 600 "$_f"
+	done
+	return 0
+}
+
+# --------------------------------------------------------------- sessions
+sess_line() { [ -f "$SESSDIR/$1" ] && cut -d' ' -f1-4 "$SESSDIR/$1"; }
+
+# the session that currently owns a device address: newest one that is not
+# already cut off for quota, so billing follows the last sign-in on that device
+sess_for_ip() {
+	_sip=$1
+	[ -d "$SESSDIR" ] || return 0
+	for _sf in $(ls -t "$SESSDIR" 2>/dev/null); do
+		[ -n "$_sf" ] || continue
+		_si=$(cut -d' ' -f3 "$SESSDIR/$_sf" 2>/dev/null)
+		[ "$_si" = "$_sip" ] || continue
+		[ "$(cut -d' ' -f5 "$SESSDIR/$_sf" 2>/dev/null)" = "over" ] && continue
+		printf '%s %s' "$(cut -d' ' -f1 "$SESSDIR/$_sf")" "$(cut -d' ' -f2 "$SESSDIR/$_sf")"
+		return 0
+	done
+	return 0
+}
+
+_deauth_if_last() {
+	_dip=$1; _dmac=$2
+	if [ -d "$SESSDIR" ] && awk -v ip="$_dip" -v m="$_dmac" \
+		'($5 != "over") && (((ip!="") && $3==ip) || (m!="-" && m!="" && $2==m)) { f=1 } END { exit f?0:1 }' \
+		"$SESSDIR"/* 2>/dev/null; then
+		return 0
+	fi
+	nft4_del "$_dip"
+	nftm_del "$_dmac"
+	return 0
+}
+
+_cmd_logout_token() {
+	_t=$1
+	_f="$SESSDIR/$_t"
+	[ -f "$_f" ] || return 0
+	_line=$(cut -d' ' -f1-3 "$_f")
+	rm -f "$_f"
+	set -- $_line
+	_deauth_if_last "$3" "$2"
+	return 0
+}
+
+# --------------------------------------------------------------- commands
+cmd_useradd() {
+	_name=$1; _pw=$2; _q=$3; _gen=0
+	valid_user "$_name" || die "invalid user name: $_name"
+	mkdir -p "$BASEDIR" "$SESSDIR" "$USAGEDIR"
+	[ -f "$USERDB" ] || : > "$USERDB"
+	[ -n "$_pw" ] || { _pw=$(rand_hex 6); _gen=1; }
+	if [ -z "$_q" ]; then
+		_q=$(user_line "$_name" | cut -d: -f5)
+		case "$_q" in ''|*[!0-9]*) _q=$(cfg_def default_quota 0) ;; esac
+	fi
+	_q=$(to_bytes "$_q")
+	case "$_q" in ''|*[!0-9]*) _q=0 ;; esac
+	_salt=$(rand_hex 8)
+	_hash=$(hash_pw "$_salt" "$_pw")
+	if grep -q "^$_name:" "$USERDB"; then
+		awk -F: -v n="$_name" -v s="$_salt" -v h="$_hash" -v q="$_q" 'BEGIN { OFS=":" }
+			$1==n { print n, s, h, 1, q; next } { print }' "$USERDB" > "$USERDB.new" && mv "$USERDB.new" "$USERDB"
+		printf 'updated: %s (quota %s)\n' "$_name" "$(quota_text "$_q")"
+	else
+		printf '%s:%s:%s:1:%s\n' "$_name" "$_salt" "$_hash" "$_q" >> "$USERDB"
+		printf 'created: %s (quota %s)\n' "$_name" "$(quota_text "$_q")"
+	fi
+	chmod 600 "$USERDB"
+	[ "$_gen" = "1" ] && printf 'password: %s\n' "$_pw"
+	return 0
+}
+
+quota_text() { [ "${1:-0}" -gt 0 ] 2>/dev/null && human_bytes "$1" || printf 'unlimited'; }
+
+cmd_passwd() {
+	valid_user "$1" || die "invalid user name: $1"
+	[ -n "$2" ] || die "usage: portal passwd <name> <password>"
+	grep -q "^$1:" "$USERDB" 2>/dev/null || die "no such user: $1"
+	cmd_useradd "$1" "$2"
+}
+
+cmd_userdel() {
+	grep -q "^$1:" "$USERDB" 2>/dev/null || die "no such user: $1"
+	awk -F: -v n="$1" '$1 != n' "$USERDB" > "$USERDB.new" && mv "$USERDB.new" "$USERDB"
+	for _f in "$SESSDIR"/*; do
+		[ -f "$_f" ] || continue
+		[ "$(cut -d' ' -f1 "$_f")" = "$1" ] && _cmd_logout_token "${_f##*/}"
+	done
+	printf 'removed: %s\n' "$1"
+}
+
+cmd_users() {
+	printf '%-14s %-10s %-10s %-10s %s\n' USER USED QUOTA LEFT SESSIONS
+	[ -f "$USERDB" ] || return 0
+	while IFS=: read -r _n _s _h _st _q; do
+		[ -n "$_n" ] || continue
+		_c=$(grep -l "^$_n " "$SESSDIR"/* 2>/dev/null | wc -l)
+		_q=$(quota_of "$_n"); _u=$(used_of "$_n")
+		if [ "$_q" -gt 0 ]; then
+			_r=$(( _q - _u )); [ "$_r" -lt 0 ] && _r=0
+			_left=$(human_bytes "$_r")
+		else
+			_left=unlimited
+		fi
+		printf '%-14s %-10s %-10s %-10s %s\n' "$_n" "$(human_bytes "$_u")" "$(quota_text "$_q")" "$_left" "$_c"
+	done < "$USERDB"
+	return 0
+}
+
+cmd_quota() {
+	valid_user "$1" || die "invalid user name: $1"
+	grep -q "^$1:" "$USERDB" 2>/dev/null || die "no such user: $1"
+	_q=$(to_bytes "$2")
+	case "$_q" in ''|*[!0-9]*) die "invalid quota: $2" ;; esac
+	awk -F: -v n="$1" -v q="$_q" 'BEGIN { OFS=":" }
+		$1==n { $5=q; print; next } { print }' "$USERDB" > "$USERDB.new" && mv "$USERDB.new" "$USERDB"
+	chmod 600 "$USERDB"
+	printf 'quota for %s: %s\n' "$1" "$(quota_text "$_q")"
+	cmd_sync
+}
+
+cmd_reset() {
+	if [ "$1" = "all" ]; then
+		: > "$USERSDB"
+		: > "$DEVDB"
+		for _f in "$SESSDIR"/*; do
+			[ -f "$_f" ] || continue
+			set -- $(cut -d' ' -f1-4 "$_f")
+			[ -n "${4:-}" ] && printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" > "$_f"
+		done
+		printf 'usage counters reset for everyone\n'
+	else
+		valid_user "$1" || die "invalid user name: $1"
+		set_used "$1" 0
+		[ -f "$DEVDB" ] && awk -v n="$1" '$2 != n' "$DEVDB" > "$DEVDB.new" && mv "$DEVDB.new" "$DEVDB"
+		printf 'usage counter reset for %s\n' "$1"
+	fi
+	cmd_sync
+}
+
+_human_left() {
+	_s=$1
+	[ "$_s" -gt 0 ] 2>/dev/null || { printf 'expired'; return; }
+	_h=$((_s / 3600)); _m=$(( (_s % 3600) / 60 ))
+	if [ "$_h" -gt 0 ]; then printf '%dh %02dm' "$_h" "$_m"; else printf '%dm' "$_m"; fi
+}
+
+cmd_traffic() {
+	sample_usage
+	enforce_quota >/dev/null 2>&1
+	cmd_users
+}
+
+cmd_devices() {
+	printf '%-18s %-14s %-16s %s\n' MAC USER IP USED
+	[ -f "$DEVDB" ] && sort -k3 -nr "$DEVDB" | while read -r _m _u _b _ip; do
+		[ -n "$_m" ] || continue
+		printf '%-18s %-14s %-16s %s\n' "$_m" "$_u" "${_ip:--}" "$(human_bytes "$_b")"
+	done
+	return 0
+}
+
+cmd_sessions() {
+	_now=$(date +%s)
+	printf '%-14s %-18s %-16s %-10s %s\n' USER MAC IP LEFT USED
+	[ -d "$SESSDIR" ] || return 0
+	for _f in "$SESSDIR"/*; do
+		[ -f "$_f" ] || continue
+		set -- $(cut -d' ' -f1-5 "$_f")
+		[ -n "${4:-}" ] || continue
+		_used=$(human_bytes "$(used_of "$1")")
+		_rem=$(( $4 - _now ))
+		if [ "${5:-}" = "over" ]; then
+			printf '%-14s %-18s %-16s %-10s %s\n' "$1" "$2" "$3" "quota-out" "$_used"
+		elif [ "$_rem" -le 0 ]; then
+			printf '%-14s %-18s %-16s %-10s %s\n' "$1" "$2" "$3" expired "$_used"
+		else
+			printf '%-14s %-18s %-16s %-10s %s\n' "$1" "$2" "$3" "$(_human_left "$_rem")" "$_used"
+		fi
+	done
+	return 0
+}
+
+cmd_check() {
+	_t=$1
+	printf '%s' "$_t" | grep -qE '^[0-9a-f]{16,64}$' || return 1
+	_f="$SESSDIR/$_t"
+	[ -f "$_f" ] || return 1
+	set -- $(cut -d' ' -f1-5 "$_f")
+	[ -n "${4:-}" ] || return 1
+	if [ "$4" -le "$(date +%s)" ] 2>/dev/null; then
+		rm -f "$_f"
+		_deauth_if_last "${3:-}" "${2:-}"
+		return 1
+	fi
+	printf '%s %s %s %s %s\n' "$1" "$2" "${3:-}" "$4" "${5:-ok}"
+}
+
+cmd_login() {
+	_u=$1; _p=$2; _ip=$3
+	[ -n "$_u" ] && [ -n "$_p" ] && [ -n "$_ip" ] || return 1
+	_l=$(grep -m1 "^$_u:" "$USERDB" 2>/dev/null)
+	[ -n "$_l" ] || return 1
+	_salt=$(printf '%s' "$_l" | cut -d: -f2)
+	_hash=$(printf '%s' "$_l" | cut -d: -f3)
+	_state=$(printf '%s' "$_l" | cut -d: -f4)
+	[ "$_state" = "1" ] || return 1
+	[ "$(hash_pw "$_salt" "$_p")" = "$_hash" ] || return 1
+
+	# data cap already reached: no new session until it is raised or reset
+	_q=$(quota_of "$_u"); _used=$(used_of "$_u")
+	if [ "$_q" -gt 0 ] && [ "$_used" -ge "$_q" ]; then
+		log "login refused (quota): $_u $_used/$_q"
+		return 3
+	fi
+
+	_mac=$(mac_of_ip "$_ip")
+	[ -n "$_mac" ] || _mac="-"
+	_secs=$(( $(cfg_def session_hours 24) * 3600 ))
+	[ "$_secs" -gt 60 ] 2>/dev/null || _secs=86400
+	_exp=$(( $(date +%s) + _secs ))
+	_tok=$(rand_hex 16)
+	mkdir -p "$SESSDIR"
+	printf '%s %s %s %s\n' "$_u" "$_mac" "$_ip" "$_exp" > "$SESSDIR/$_tok"
+	chmod 600 "$SESSDIR/$_tok"
+	nft4_add "$_ip" "$_secs"
+	nftm_add "$_mac" "$_secs"
+	log "login: $_u $_ip $_mac"
+	printf '%s %s\n' "$_tok" "$_exp"
+	return 0
+}
+
+cmd_logout() {
+	[ -n "$1" ] || return 1
+	_t=$1
+	_l=$(cat "$SESSDIR/$_t" 2>/dev/null)
+	if [ -n "$_l" ]; then
+		_u=$(printf '%s' "$_l" | cut -d' ' -f1)
+		_im=$(printf '%s' "$_l" | cut -d' ' -f2-3)
+		log "logout: $_u ($_im)"
+	fi
+	_cmd_logout_token "$_t"
+	return 0
+}
+
+cmd_kick() {
+	_needle=$1
+	_found=0
+	for _f in "$SESSDIR"/*; do
+		[ -f "$_f" ] || continue
+		_t=${_f##*/}
+		set -- $(cut -d' ' -f1-3 "$_f")
+		if [ "$1" = "$_needle" ] || [ "$2" = "$_needle" ] || [ "$_t" = "$_needle" ]; then
+			printf 'signed out: %s (%s)\n' "$1" "$2"
+			_cmd_logout_token "$_t"
+			_found=1
+		fi
+	done
+	[ "$_found" = "1" ] || printf 'no active session for: %s\n' "$_needle"
+}
+
+cmd_sync() {
+	sample_usage
+	enforce_quota
+	[ -d "$SESSDIR" ] || return 0
+	_now=$(date +%s)
+	_ok_ip=""; _ok_mac=""
+	for _f in "$SESSDIR"/*; do
+		[ -f "$_f" ] || continue
+		_t=${_f##*/}
+		set -- $(cut -d' ' -f1-5 "$_f")
+		[ -n "${4:-}" ] || { rm -f "$_f"; continue; }
+		_rem=$(( $4 - _now ))
+		if [ "$_rem" -le 0 ]; then
+			rm -f "$_f"
+			continue
+		fi
+		# the client left: end its session now, so reconnecting shows the portal
+		# again instead of reusing an authorisation granted hours ago
+		if [ "$(cfg_def drop_on_disconnect 1)" != "0" ] && ! mac_present "$2"; then
+			log "session ended (device left): $1 $2"
+			rm -f "$_f"
+			continue
+		fi
+		_cur_ip=$(ip_of_mac "$2")
+		[ -n "$_cur_ip" ] && _ip=$_cur_ip || _ip=$3
+		if [ "$_ip" != "$3" ]; then
+			if [ "${5:-}" = "over" ]; then
+				printf '%s %s %s %s over\n' "$1" "$2" "$_ip" "$4" > "$_f"
+			else
+				printf '%s %s %s %s\n' "$1" "$2" "$_ip" "$4" > "$_f"
+			fi
+			chmod 600 "$_f"
+		fi
+		if [ "${5:-}" = "over" ]; then
+			nft4_del "$_ip"
+			nftm_del "$2"
+			continue
+		fi
+		nft4_add "$_ip" "$_rem"
+		nftm_add "$2" "$_rem"
+		_ok_ip="$_ok_ip $_ip"
+		_ok_mac="$_ok_mac $2"
+	done
+
+	# drop stale authorisations whose session is gone
+	for _e in $(set_members $SET4); do
+		case " $_ok_ip " in *" $_e "*) ;; *) nft4_del "$_e" ;; esac
+	done
+	for _e in $(set_members $SETM); do
+		case " $_ok_mac " in *" $_e "*) ;; *) nftm_del "$_e" ;; esac
+	done
+	return 0
+}
+
+cmd_status() {
+	_net=$(lan_net)
+	_n4=$(set_members $SET4 | wc -l)
+	_nm=$(set_members $SETM | wc -l)
+	_ns=$(ls -1 "$SESSDIR" 2>/dev/null | wc -l)
+	_na=$(wc -l < "$USERDB" 2>/dev/null || echo 0)
+	if enabled; then _st=enabled; else _st=disabled; fi
+	printf 'gate      : %s\n' "$_st"
+	printf 'portal    : http://%s:%s/\n' "$(lan_ip)" "$(cfg_def port 8081)"
+	printf 'admin     : http://%s:%s/admin\n' "$(lan_ip)" "$(cfg_def port 8081)"
+	printf 'lan       : %s\n' "$_net"
+	printf 'accounts  : %s\n' "$_na"
+	printf 'sessions  : %s\n' "$_ns"
+	printf 'authorised: %s ip / %s mac\n' "$_n4" "$_nm"
+	printf 'metering  : %s\n' "$(nft list set inet fw4 $SETU >/dev/null 2>&1 && echo on || echo off)"
+	printf 'rules     : %s\n' "$INCLUDE"
+	[ -f "$INCLUDE" ] && printf 'installed : %s\n' "$(ls -l "$INCLUDE" | awk '{print $6, $7, $8}')"
+}
+
+# pipe separated state for the admin page: user|name|used|quota|left|over|sessions
+cmd_state() {
+	printf 'gate|%s\n' "$(enabled && echo 1 || echo 0)"
+	printf 'port|%s\n' "$(cfg_def port 8081)"
+	[ -f "$USERDB" ] && while IFS=: read -r _n _s _h _st _q; do
+		[ -n "$_n" ] || continue
+		_q=$(quota_of "$_n"); _u=$(used_of "$_n")
+		_over=0
+		[ "$_q" -gt 0 ] && [ "$_u" -ge "$_q" ] && _over=1
+		_left=-1
+		[ "$_q" -gt 0 ] && { _left=$(( _q - _u )); [ "$_left" -lt 0 ] && _left=0; }
+		_c=$(grep -l "^$_n " "$SESSDIR"/* 2>/dev/null | wc -l)
+		printf 'user|%s|%s|%s|%s|%s|%s\n' "$_n" "$_u" "$_q" "$_left" "$_over" "$_c"
+	done < "$USERDB"
+	[ -f "$DEVDB" ] && while read -r _m _u _b _ip; do
+		[ -n "$_m" ] || continue
+		printf 'dev|%s|%s|%s|%s\n' "$_m" "$_u" "${_ip:--}" "$_b"
+	done < "$DEVDB"
+	return 0
+}
+
+cmd_adminpass() {
+	[ -n "$1" ] || die "usage: portal adminpass <password>"
+	_s=$(rand_hex 8)
+	uci set $CONF.settings.admin_salt="$_s"
+	uci set $CONF.settings.admin_hash="$(hash_pw "$_s" "$1")"
+	uci commit $CONF
+	printf 'admin password updated\n'
+}
+
+cmd_admincheck() {
+	[ -n "$1" ] || return 1
+	_s=$(cfg admin_salt); _h=$(cfg admin_hash)
+	[ -n "$_h" ] || return 1
+	[ "$(hash_pw "$_s" "$1")" = "$_h" ]
+}
+
+cmd_reload() {
+	sample_usage
+	gen_include || die "could not install rules"
+	cmd_sync
+	if [ -x /etc/init.d/portal ]; then /etc/init.d/portal restart >/dev/null 2>&1; fi
+	if enabled; then _gs=gate-on; else _gs=gate-off; fi
+	printf 'portal: rules reloaded (%s)\n' "$_gs"
+}
+
+usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
+
+main() {
+	case "$1" in
+		useradd) shift; [ -n "$1" ] || die "usage: portal useradd <name> [password] [quota]"; cmd_useradd "$@" ;;
+		passwd) shift; cmd_passwd "$@" ;;
+		userdel|deluser) shift; [ -n "$1" ] || die "usage: portal userdel <name>"; cmd_userdel "$1" ;;
+		users) cmd_users ;;
+		quota) shift; [ -n "$1" ] || die "usage: portal quota <name> <value|0>"; cmd_quota "$1" "$2" ;;
+		reset) shift; [ -n "$1" ] || die "usage: portal reset <name|all>"; cmd_reset "$1" ;;
+		traffic) cmd_traffic ;;
+		devices) cmd_devices ;;
+		sessions) cmd_sessions ;;
+		check) shift; cmd_check "$1" ;;
+		login) shift; cmd_login "$1" "$2" "$3" ;;
+		logout) shift; cmd_logout "$1" ;;
+		kick) shift; [ -n "$1" ] || die "usage: portal kick <name|mac|token>"; cmd_kick "$1" ;;
+		sync) cmd_sync ;;
+		state) cmd_state ;;
+		status) cmd_status ;;
+		adminpass) shift; cmd_adminpass "$1" ;;
+		admincheck) shift; cmd_admincheck "$1" ;;
+		reload) cmd_reload ;;
+		boot) gen_include && sample_usage && cmd_sync ;;
+		enable) uci set $CONF.settings.enabled='1'; uci commit $CONF; gen_include && sample_usage && cmd_sync && echo "gate enabled" ;;
+		disable) uci set $CONF.settings.enabled='0'; uci commit $CONF; gen_include && echo "gate disabled (everyone has internet)" ;;
+		*|help|-h|--help) usage ;;
+	esac
+}
+
+main "$@"

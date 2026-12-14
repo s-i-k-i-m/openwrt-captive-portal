@@ -1,0 +1,6 @@
+config portal 'settings'
+	option enabled '1'
+	option port '8081'
+	option session_hours '24'
+	option default_quota '0'
+	option drop_on_disconnect '1'

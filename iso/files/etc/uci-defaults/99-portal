@@ -1,0 +1,48 @@
+#!/bin/sh
+# 99-portal - first boot setup for the captive portal image.
+# Creates the runtime directories, the cron entry, a default account and an admin
+# password; both passwords are written to /root/portal-credentials.txt.
+[ -x /usr/sbin/portal ] || exit 0
+
+mkdir -p /etc/portal/sessions /etc/portal/usage
+chmod 700 /etc/portal /etc/portal/sessions /etc/portal/usage 2>/dev/null
+
+uci -q get portal.settings.enabled >/dev/null 2>&1 || {
+	uci set portal.settings.enabled='1'
+	uci set portal.settings.port='8081'
+	uci set portal.settings.session_hours='24'
+	uci set portal.settings.default_quota='0'
+	uci commit portal
+}
+
+if ! crontab -l 2>/dev/null | grep -q '/usr/sbin/portal sync'; then
+	{ crontab -l 2>/dev/null; echo '* * * * * /usr/sbin/portal sync >/dev/null 2>&1'; } | crontab -
+fi
+
+if [ ! -f /etc/portal/users ]; then
+	PW=$(cat /proc/sys/kernel/random/uuid | cut -c1-8)
+	/usr/sbin/portal useradd admin "$PW" 0 >/dev/null 2>&1
+	printf 'client login  http://192.168.1.1:8081/  user: admin  password: %s\n' "$PW" \
+		>> /root/portal-credentials.txt
+fi
+
+# ssh: simple password login, no key required
+ROOTPW='1234'
+printf '%s\n%s\n' "$ROOTPW" "$ROOTPW" | passwd root >/dev/null 2>&1
+printf 'ssh           root@192.168.1.1  password: %s\n' "$ROOTPW" \
+	>> /root/portal-credentials.txt
+uci set dropbear.@dropbear[0].PasswordAuth='on'
+uci set dropbear.@dropbear[0].RootPasswordAuth='on'
+uci commit dropbear
+/etc/init.d/dropbear restart >/dev/null 2>&1
+
+if ! uci -q get portal.settings.admin_hash >/dev/null 2>&1; then
+	APW=$(cat /proc/sys/kernel/random/uuid | cut -c1-10)
+	/usr/sbin/portal adminpass "$APW" >/dev/null 2>&1
+	printf 'admin page    http://192.168.1.1:8081/admin/  password: %s\n' "$APW" \
+		>> /root/portal-credentials.txt
+fi
+chmod 600 /root/portal-credentials.txt 2>/dev/null
+
+/etc/init.d/portal enable >/dev/null 2>&1
+exit 0

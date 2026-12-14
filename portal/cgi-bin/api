@@ -1,0 +1,133 @@
+#!/bin/sh
+# /www-portal/cgi-bin/api - JSON backend for the local login portal
+#   GET  ?action=status     -> current session + data usage for this client
+#   POST  action=login      -> user=..&pass=..
+#   POST  action=logout
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+PORTAL=/usr/sbin/portal
+DECODER=/usr/lib/portal/urldecode.awk
+STATE=/tmp/portal
+mkdir -p "$STATE/fails" 2>/dev/null
+
+CT='Content-Type: application/json; charset=utf-8'
+NC='Cache-Control: no-store'
+
+json() {
+	printf "$CT\r\n$NC\r\n\r\n%s\n" "$1"
+}
+
+fail() {
+	json "{\"ok\":false,\"error\":\"$2\"}"
+	exit 0
+}
+
+dec() { printf '%s' "$1" | awk -f "$DECODER"; }
+
+param() { # $1 = encoded string, $2 = key
+	printf '%s' "$1" | tr '&' '\n' | sed -n "s/^$2=//p" | head -1
+}
+
+read_body() {
+	BODY=""
+	[ "$REQUEST_METHOD" = "POST" ] || return 0
+	_len=${CONTENT_LENGTH:-0}
+	case "$_len" in ''|*[!0-9]*) return 0 ;; esac
+	[ "$_len" -gt 0 ] && [ "$_len" -le 4096 ] || return 0
+	BODY=$(dd bs=1 count="$_len" 2>/dev/null)
+}
+
+cookie_token() {
+	printf '%s' "${HTTP_COOKIE:-}" | tr ';' '\n' |
+		sed -n 's/^ *portal=\([0-9a-fA-F]\{16,64\}\)$/\1/p' | head -1
+}
+
+fail_count() {
+	_cnt=$(cat "$STATE/fails/$1" 2>/dev/null)
+	case "$_cnt" in ''|*[!0-9]*) _cnt=0 ;; esac
+	printf '%s' "$_cnt"
+}
+
+fail_bump() {
+	[ -f "$STATE/fails/$1" ] || : > "$STATE/fails/$1"
+	_ts=$(( $(date +%s) - $(stat -c %Y "$STATE/fails/$1" 2>/dev/null || date +%s) ))
+	[ "$_ts" -gt 600 ] && : > "$STATE/fails/$1"
+	printf 'x\n' >> "$STATE/fails/$1"
+	chmod 600 "$STATE/fails/$1" 2>/dev/null
+}
+
+# used quota left for a user, from the machine-readable state
+usage_of() {
+	"$PORTAL" state 2>/dev/null | awk -F'|' -v u="$1" '
+		$1 == "user" && $2 == u { printf "%s %s %s", $3, $4, $5; exit }'
+}
+
+read_body
+ACTION=$(param "$QUERY_STRING" action)
+[ -n "$ACTION" ] || ACTION=$(param "$BODY" action)
+[ -n "$ACTION" ] || ACTION=status
+TOKEN=$(cookie_token)
+IP=${REMOTE_ADDR:-}
+
+case "$ACTION" in
+status)
+	if [ -n "$TOKEN" ] && _info=$("$PORTAL" check "$TOKEN" 2>/dev/null); then
+		_u=$(printf '%s' "$_info" | cut -d' ' -f1)
+		_m=$(printf '%s' "$_info" | cut -d' ' -f2)
+		_ip=$(printf '%s' "$_info" | cut -d' ' -f3)
+		_exp=$(printf '%s' "$_info" | cut -d' ' -f4)
+		_ov=$(printf '%s' "$_info" | cut -d' ' -f5)
+		_uf=$(usage_of "$_u")
+		_used=$(printf '%s' "$_uf" | cut -d' ' -f1); _used=${_used:-0}
+		_quota=$(printf '%s' "$_uf" | cut -d' ' -f2); _quota=${_quota:-0}
+		_left=$(printf '%s' "$_uf" | cut -d' ' -f3); _left=${_left:--1}
+		case "$_ov" in over) _over=1 ;; *) _over=0 ;; esac
+		json "{\"ok\":true,\"logged_in\":true,\"user\":\"$_u\",\"mac\":\"$_m\",\"ip\":\"$_ip\",\"expires\":$_exp,\"used\":$_used,\"quota\":$_quota,\"left\":$_left,\"over\":$_over,\"now\":$(date +%s)}"
+	else
+		json "{\"ok\":true,\"logged_in\":false,\"ip\":\"$IP\",\"now\":$(date +%s)}"
+	fi
+	;;
+
+login)
+	_u=$(dec "$(param "$BODY" user)")
+	_p=$(dec "$(param "$BODY" pass)")
+	[ -n "$_u" ] && [ -n "$_p" ] || fail 400 "empty-credentials"
+	printf '%s' "$_u" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$' || fail 400 "invalid-user"
+	[ -n "$IP" ] || fail 400 "no-client-address"
+
+	_cnt=$(fail_count "$IP")
+	if [ "$_cnt" -ge 10 ]; then
+		fail 429 "too-many-attempts"
+	fi
+
+	_out=$("$PORTAL" login "$_u" "$_p" "$IP" 2>/dev/null)
+	_rc=$?
+	if [ "$_rc" = "3" ]; then
+		fail 403 "quota-exceeded"
+	fi
+	if [ "$_rc" != "0" ] || [ -z "$_out" ]; then
+		fail_bump "$IP"
+		fail 401 "bad-credentials"
+	fi
+
+	set -- $_out
+	rm -f "$STATE/fails/$IP"
+	_uf=$(usage_of "$_u")
+	_used=$(printf '%s' "$_uf" | cut -d' ' -f1); _used=${_used:-0}
+	_quota=$(printf '%s' "$_uf" | cut -d' ' -f2); _quota=${_quota:-0}
+	_left=$(printf '%s' "$_uf" | cut -d' ' -f3); _left=${_left:--1}
+	printf "$CT\r\n$NC\r\nSet-Cookie: portal=%s; Path=/; Max-Age=%s; HttpOnly; SameSite=Lax\r\n\r\n" "$1" "$(( ${2:-0} - $(date +%s) ))"
+	printf '{"ok":true,"logged_in":true,"user":"%s","expires":%s,"used":%s,"quota":%s,"left":%s,"over":0,"now":%s}\n' \
+		"$_u" "$2" "$_used" "$_quota" "$_left" "$(date +%s)"
+	;;
+
+logout)
+	[ -n "$TOKEN" ] && "$PORTAL" logout "$TOKEN" >/dev/null 2>&1
+	printf "$CT\r\n$NC\r\nSet-Cookie: portal=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax\r\n\r\n{\"ok\":true,\"logged_in\":false}\n"
+	;;
+
+*)
+	fail 400 "unknown-action"
+	;;
+esac

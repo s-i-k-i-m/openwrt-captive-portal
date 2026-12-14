@@ -1,0 +1,216 @@
+#!/bin/sh
+# /www-portal/cgi-bin/admin - JSON backend for the portal admin page (/admin)
+#   POST action=login  pass=..          -> sets portal_admin cookie
+#   GET  action=state                   -> gate + users + devices
+#   POST action=create user=.. pass=.. quota=50GB
+#   POST action=setquota user=.. quota=50GB|0
+#   POST action=setpass user=.. pass=..
+#   POST action=delete user=..
+#   POST action=reset user=..|all
+#   POST action=kick target=<user|mac>
+#   POST action=gate on=1|0
+#   POST action=logout
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+PORTAL=/usr/sbin/portal
+DECODER=/usr/lib/portal/urldecode.awk
+STATE=/tmp/portal
+ADMINDIR="$STATE/admin"
+mkdir -p "$STATE/fails" "$ADMINDIR" 2>/dev/null
+chmod 700 "$ADMINDIR" 2>/dev/null
+
+CT='Content-Type: application/json; charset=utf-8'
+NC='Cache-Control: no-store'
+
+json() { printf "$CT\r\n$NC\r\n\r\n%s\n" "$1"; }
+fail() { json "{\"ok\":false,\"error\":\"$2\"}"; exit 0; }
+dec() { printf '%s' "$1" | awk -f "$DECODER"; }
+param() { printf '%s' "$1" | tr '&' '\n' | sed -n "s/^$2=//p" | head -1; }
+
+esc() { # minimal JSON string escaping for values we print
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+read_body() {
+	BODY=""
+	[ "$REQUEST_METHOD" = "POST" ] || return 0
+	_len=${CONTENT_LENGTH:-0}
+	case "$_len" in ''|*[!0-9]*) return 0 ;; esac
+	[ "$_len" -gt 0 ] && [ "$_len" -le 4096 ] || return 0
+	BODY=$(dd bs=1 count="$_len" 2>/dev/null)
+}
+
+lan_prefix() {
+	_ipaddr=$(uci -q get network.lan.ipaddr)
+	_ipaddr=${_ipaddr%%/*}
+	[ -n "$_ipaddr" ] || _ipaddr=192.168.1.1
+	printf '%s' "$(printf '%s' "$_ipaddr" | cut -d. -f1-3)"
+}
+
+# ---------------------------------------------------------------- sessions
+admin_token() {
+	printf '%s' "${HTTP_COOKIE:-}" | tr ';' '\n' |
+		sed -n 's/^ *portal_admin=\([0-9a-fA-F]\{16,64\}\)$/\1/p' | head -1
+}
+
+admin_valid() {
+	_t=$(admin_token)
+	[ -n "$_t" ] || return 1
+	_f="$ADMINDIR/$_t"
+	[ -f "$_f" ] || return 1
+	_exp=$(cut -d' ' -f1 "$_f" 2>/dev/null)
+	case "$_exp" in ''|*[!0-9]*) return 1 ;; esac
+	if [ "$_exp" -le "$(date +%s)" ]; then
+		rm -f "$_f"
+		return 1
+	fi
+	return 0
+}
+
+require_admin() {
+	admin_valid && return 0
+	json '{"ok":false,"error":"auth-required"}'
+	exit 0
+}
+
+valid_quota() { printf '%s' "$1" | grep -qiE '^[0-9]+(\.[0-9]+)?(K|M|G|T)?B?$'; }
+
+# ---------------------------------------------------------------- payload
+read_body
+ACTION=$(param "$QUERY_STRING" action)
+[ -n "$ACTION" ] || ACTION=$(param "$BODY" action)
+[ -n "$ACTION" ] || ACTION=state
+IP=${REMOTE_ADDR:-}
+NETPFX=$(lan_prefix)
+
+case "$IP" in
+	"$NETPFX".*) ;;
+	*) json '{"ok":false,"error":"lan-only"}'; exit 0 ;;
+esac
+
+case "$ACTION" in
+login)
+	_lim=$(cat "$STATE/fails/admin-$IP" 2>/dev/null)
+	case "$_lim" in ''|*[!0-9]*) _lim=0 ;; esac
+	[ "$_lim" -ge 20 ] && fail 429 "too-many-attempts"
+	_p=$(dec "$(param "$BODY" pass)")
+	[ -n "$_p" ] || fail 400 "empty-password"
+	if "$PORTAL" admincheck "$_p" >/dev/null 2>&1; then
+		if [ -r /proc/sys/kernel/random/uuid ]; then
+		_t=$(tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-32)
+	else
+		_t=$(printf '%s%s%s%s' "$(date +%s)" "$$" "$RANDOM" "$RANDOM" | sha256sum | cut -c1-32)
+	fi
+		printf '%s\n' "$(( $(date +%s) + 7200 ))" > "$ADMINDIR/$_t"
+		chmod 600 "$ADMINDIR/$_t"
+		rm -f "$STATE/fails/admin-$IP"
+		printf "$CT\r\n$NC\r\nSet-Cookie: portal_admin=%s; Path=/; Max-Age=7200; HttpOnly; SameSite=Strict\r\n\r\n" "$_t"
+		printf '{"ok":true,"admin":true}\n'
+	else
+		printf 'x\n' >> "$STATE/fails/admin-$IP"
+		fail 401 "bad-password"
+	fi
+	;;
+
+logout)
+	_t=$(admin_token)
+	[ -n "$_t" ] && rm -f "$ADMINDIR/$_t"
+	printf "$CT\r\n$NC\r\nSet-Cookie: portal_admin=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\n\r\n{\"ok\":true,\"admin\":false}\n"
+	;;
+
+state)
+	require_admin
+	_st=$("$PORTAL" state 2>/dev/null)
+	_gate=$(printf '%s\n' "$_st" | awk -F'|' '$1=="gate"{print $2; exit}')
+	_users=""
+	while IFS='|' read -r _k _n _used _quota _left _over _cnt; do
+		[ "$_k" = "user" ] || continue
+		[ -n "$_users" ] && _users="$_users,"
+		_users="$_users{\"name\":\"$(esc "$_n")\",\"used\":$_used,\"quota\":$_quota,\"left\":$_left,\"over\":$_over,\"sessions\":$_cnt}"
+	done <<EOF
+$_st
+EOF
+	_devs=""
+	while IFS='|' read -r _k _m _u _ip _b; do
+		[ "$_k" = "dev" ] || continue
+		[ -n "$_devs" ] && _devs="$_devs,"
+		_devs="$_devs{\"mac\":\"$(esc "$_m")\",\"user\":\"$(esc "$_u")\",\"ip\":\"$(esc "$_ip")\",\"used\":$_b}"
+	done <<EOF
+$_st
+EOF
+	json "{\"ok\":true,\"gate\":${_gate:-1},\"users\":[$_users],\"devices\":[$_devs]}"
+	;;
+
+create)
+	require_admin
+	_u=$(dec "$(param "$BODY" user)")
+	_p=$(dec "$(param "$BODY" pass)")
+	_q=$(dec "$(param "$BODY" quota)")
+	printf '%s' "$_u" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$' || fail 400 "invalid-user"
+	[ -n "$_q" ] || _q=0
+	valid_quota "$_q" || fail 400 "invalid-quota"
+	_out=$("$PORTAL" useradd "$_u" "$_p" "$_q" 2>&1)
+	[ $? -eq 0 ] || fail 500 "$(esc "$_out")"
+	json "{\"ok\":true,\"message\":\"$(esc "$_out")\"}"
+	;;
+
+setquota)
+	require_admin
+	_u=$(dec "$(param "$BODY" user)")
+	_q=$(dec "$(param "$BODY" quota)")
+	valid_quota "$_q" || fail 400 "invalid-quota"
+	_out=$("$PORTAL" quota "$_u" "$_q" 2>&1)
+	[ $? -eq 0 ] || fail 400 "$(esc "$_out")"
+	json "{\"ok\":true,\"message\":\"$(esc "$_out")\"}"
+	;;
+
+setpass)
+	require_admin
+	_u=$(dec "$(param "$BODY" user)")
+	_p=$(dec "$(param "$BODY" pass)")
+	[ -n "$_p" ] || fail 400 "empty-password"
+	_out=$("$PORTAL" passwd "$_u" "$_p" 2>&1)
+	[ $? -eq 0 ] || fail 400 "$(esc "$_out")"
+	json '{"ok":true}'
+	;;
+
+delete)
+	require_admin
+	_u=$(dec "$(param "$BODY" user)")
+	_out=$("$PORTAL" userdel "$_u" 2>&1)
+	[ $? -eq 0 ] || fail 400 "$(esc "$_out")"
+	json '{"ok":true}'
+	;;
+
+reset)
+	require_admin
+	_u=$(dec "$(param "$BODY" user)")
+	[ -n "$_u" ] || _u=all
+	"$PORTAL" reset "$_u" >/dev/null 2>&1
+	json '{"ok":true}'
+	;;
+
+kick)
+	require_admin
+	_t=$(dec "$(param "$BODY" target)")
+	[ -n "$_t" ] || fail 400 "missing-target"
+	"$PORTAL" kick "$_t" >/dev/null 2>&1
+	json '{"ok":true}'
+	;;
+
+gate)
+	require_admin
+	_on=$(dec "$(param "$BODY" on)")
+	if [ "$_on" = "1" ]; then
+		"$PORTAL" enable >/dev/null 2>&1
+	else
+		"$PORTAL" disable >/dev/null 2>&1
+	fi
+	json '{"ok":true}'
+	;;
+
+*)
+	fail 400 "unknown-action"
+	;;
+esac
